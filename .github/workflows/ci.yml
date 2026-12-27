@@ -13,6 +13,7 @@ env:
   JWT_SECRET: 'ci-test-jwt-secret-do-not-use-in-production'
   SESSION_SECRET: 'ci-test-session-secret'
   NODE_ENV: 'test'
+  CI: 'true'
 
 jobs:
   lint-and-test:
@@ -52,36 +53,35 @@ jobs:
         run: npm install
 
       - name: Install server dependencies
-        run: |
-          cd ${{ env.SERVER_DIR }}
-          npm install
+        working-directory: ${{ env.SERVER_DIR }}
+        run: npm install
 
       - name: Install client dependencies
-        run: |
-          cd ${{ env.CLIENT_DIR }}
-          npm install
+        working-directory: ${{ env.CLIENT_DIR }}
+        run: npm install
 
       - name: Initialize test database
+        working-directory: ${{ env.SERVER_DIR }}
         run: |
-          cd ${{ env.SERVER_DIR }}
           node -e "
             const { initDb, pool } = require('./db');
             (async () => {
               await initDb();
               await pool.end();
               console.log('Test database initialized');
-            })();
+            })().catch(err => {
+              console.error('DB init failed:', err);
+              process.exit(1);
+            });
           "
 
       - name: Build React frontend
-        run: |
-          cd ${{ env.CLIENT_DIR }}
-          npm run build
+        working-directory: ${{ env.CLIENT_DIR }}
+        run: npm run build
 
       - name: Run tests
-        run: |
-          cd ${{ env.SERVER_DIR }}
-          npm test
+        working-directory: ${{ env.SERVER_DIR }}
+        run: npm test
 
   deploy:
     name: Deploy to Render
