@@ -1,0 +1,67 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CLIENT_DIR: dt projject/skill-lence/client
+  SERVER_DIR: dt projject/skill-lence
+
+jobs:
+  lint-and-test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: |
+            package.json
+            ${{ env.SERVER_DIR }}/package.json
+            ${{ env.CLIENT_DIR }}/package.json
+
+      - name: Install root dependencies
+        run: npm install
+
+      - name: Install server dependencies
+        run: |
+          cd ${{ env.SERVER_DIR }}
+          npm install
+
+      - name: Install client dependencies
+        run: |
+          cd ${{ env.CLIENT_DIR }}
+          npm install
+
+      - name: Build React frontend
+        run: |
+          cd ${{ env.CLIENT_DIR }}
+          npm run build
+
+      - name: Run tests
+        run: |
+          cd ${{ env.SERVER_DIR }}
+          npm test
+
+  deploy:
+    name: Deploy to Render
+    needs: lint-and-test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy to Render
+        run: |
+          curl -X POST ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
