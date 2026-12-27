@@ -1,6 +1,6 @@
 const request = require('supertest');
 const { app } = require('./setup');
-const { get, run } = require('../dt projject/skill-lence/db');
+const { get, run } = require('../db');
 
 const TEST_EMAIL = `test${Date.now()}@skilllence.local`;
 const TEST_PASSWORD = 'TestPass123!';

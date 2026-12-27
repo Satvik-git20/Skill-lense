@@ -7,13 +7,32 @@ on:
     branches: [main]
 
 env:
-  CLIENT_DIR: dt projject/skill-lence/client
-  SERVER_DIR: dt projject/skill-lence
+  SERVER_DIR: 'dt projject/skill-lence'
+  CLIENT_DIR: 'dt projject/skill-lence/client'
+  DATABASE_URL: 'postgresql://postgres:postgres@localhost:5432/skilllence_test'
+  JWT_SECRET: 'ci-test-jwt-secret-do-not-use-in-production'
+  SESSION_SECRET: 'ci-test-session-secret'
+  NODE_ENV: 'test'
 
 jobs:
   lint-and-test:
     name: Lint & Test
     runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: skilllence_test
+        ports:
+          - '5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     steps:
       - name: Checkout repository
@@ -41,6 +60,18 @@ jobs:
         run: |
           cd ${{ env.CLIENT_DIR }}
           npm install
+
+      - name: Initialize test database
+        run: |
+          cd ${{ env.SERVER_DIR }}
+          node -e "
+            const { initDb, pool } = require('./db');
+            (async () => {
+              await initDb();
+              await pool.end();
+              console.log('Test database initialized');
+            })();
+          "
 
       - name: Build React frontend
         run: |

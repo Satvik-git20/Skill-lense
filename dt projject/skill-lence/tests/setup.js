@@ -5,8 +5,8 @@ process.env.JWT_SECRET = 'test-jwt-secret-do-not-use-in-production';
 process.env.SESSION_SECRET = 'test-session-secret';
 process.env.NODE_ENV = 'test';
 
-const app = require('../dt projject/skill-lence/server');
-const { initDb, pool } = require('../dt projject/skill-lence/db');
+const app = require('../server');
+const { initDb, pool } = require('../db');
 
 let server;
 
