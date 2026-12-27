@@ -26,7 +26,7 @@ document.getElementById('login-form').addEventListener('submit', async e => {
   const data = await res.json();
   if (data.token) {
     localStorage.setItem('skilllence_token', data.token);
-    localStorage.setItem('skilllence_user', JSON.stringify({ email, name: data.name, role: data.role }));
+    localStorage.setItem('skilllence_user', JSON.stringify({ id: data.id, email, name: data.name, role: data.role }));
     window.location.href = '/dashboard.html';
   } else {
     document.getElementById('login-error').textContent = data.error || 'Login failed';
@@ -45,7 +45,7 @@ document.getElementById('signup-form').addEventListener('submit', async e => {
   const data = await res.json();
   if (data.token) {
     localStorage.setItem('skilllence_token', data.token);
-    localStorage.setItem('skilllence_user', JSON.stringify({ email, name, role }));
+    localStorage.setItem('skilllence_user', JSON.stringify({ id: data.id, email, name, role }));
     window.location.href = '/dashboard.html';
   } else {
     document.getElementById('signup-error').textContent = data.error || 'Signup failed';

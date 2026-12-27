@@ -12,6 +12,7 @@ document.getElementById('admin-login').addEventListener('click', async () => {
   const r = await postJSON('/api/login', { email, password: pass });
   if (r.token) {
     localStorage.setItem('skilllence_token', r.token);
+    localStorage.setItem('skilllence_user', JSON.stringify({ id: r.id, email, name: r.name, role: r.role }));
     document.getElementById('admin-status').textContent = 'Logged in as ' + (r.name || email);
   } else {
     document.getElementById('admin-status').textContent = 'Login failed';
