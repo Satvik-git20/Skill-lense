@@ -4,7 +4,13 @@ const bodyParser = require('body-parser');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const db = require('./db');
+const cookieParser = require('cookie-parser');
+const session = require('express-session');
+const pgSession = require('connect-pg-simple')(session);
+const passport = require('passport');
+const LinkedInStrategy = require('passport-linkedin-oauth2').Strategy;
+const { Pool } = require('pg');
+const { get, all, run, initDb, testConnection } = require('./db');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -18,85 +24,223 @@ const JUDGE0_URL = process.env.JUDGE0_URL || null; // optional Judge0 endpoint f
 const JUDGE0_KEY = process.env.JUDGE0_KEY || null; // optional token
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || null; // optional OpenAI key for generation
 
+// LinkedIn OAuth configuration
+const LINKEDIN_CLIENT_ID = process.env.LINKEDIN_CLIENT_ID || '';
+const LINKEDIN_CLIENT_SECRET = process.env.LINKEDIN_CLIENT_SECRET || '';
+const LINKEDIN_CALLBACK_URL = process.env.LINKEDIN_CALLBACK_URL || 'http://localhost:3000/auth/linkedin/callback';
+
+// Session middleware (required for OAuth state verification)
 app.use(cors());
 app.use(bodyParser.json());
+app.use(cookieParser());
 
-// Serve static frontend
+app.use(session({
+  store: process.env.DATABASE_URL || process.env.POSTGRES_URL
+    ? new pgSession({ pool: require('./db').pool, tableName: 'session' })
+    : undefined,
+  secret: process.env.SESSION_SECRET || JWT_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    secure: process.env.NODE_ENV === 'production',
+    httpOnly: true,
+    maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
+  }
+}));
+
+// Passport initialization
+app.use(passport.initialize());
+app.use(passport.session());
+
+// Serve React frontend build (production) or static public assets
+app.use(express.static(path.join(__dirname, 'client', 'dist')));
 app.use(express.static(path.join(__dirname, 'public')));
 
+// ============ LinkedIn OAuth ============
+passport.use(new LinkedInStrategy({
+  clientID: LINKEDIN_CLIENT_ID,
+  clientSecret: LINKEDIN_CLIENT_SECRET,
+  callbackURL: LINKEDIN_CALLBACK_URL,
+  scope: ['r_liteprofile', 'r_emailaddress'],
+}, async (accessToken, refreshToken, profile, done) => {
+  try {
+    const email = profile.emails && profile.emails[0] ? profile.emails[0].value : null;
+    const name = profile.displayName || profile.name || 'LinkedIn User';
+    const linkedinUrl = profile.profileUrl || `https://linkedin.com/in/${profile.id || ''}`;
+
+    if (!email) {
+      return done(null, false, { message: 'LinkedIn account has no email address' });
+    }
+
+    // Find existing user by email
+    let user = await get('SELECT id, email, role, name FROM users WHERE email = $1', [email]);
+
+    if (!user) {
+      // Create new user from LinkedIn profile (role defaults to student)
+      const info = await run(
+        'INSERT INTO users (name, email, passwordHash, role, linkedin_url) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+        [name, email, bcrypt.hashSync(require('crypto').randomBytes(32).toString('hex'), 12), 'student', linkedinUrl]
+      );
+      user = {
+        id: info.lastInsertRowid,
+        email,
+        role: 'student',
+        name,
+        linkedin_url: linkedinUrl
+      };
+    } else {
+      // Update LinkedIn URL if missing
+      if (!user.linkedin_url) {
+        await run('UPDATE users SET linkedin_url = $1 WHERE id = $2', [linkedinUrl, user.id]);
+      }
+    }
+
+    return done(null, user);
+  } catch (err) {
+    return done(err);
+  }
+}));
+
+// Serialize user for session
+passport.serializeUser((user, done) => done(null, user.id));
+passport.deserializeUser(async (id, done) => {
+  try {
+    const user = await get('SELECT id, email, role, name FROM users WHERE id = $1', [id]);
+    done(null, user || false);
+  } catch (err) {
+    done(err);
+  }
+});
+
+// Initiate LinkedIn OAuth
+app.get('/auth/linkedin', passport.authenticate('linkedin'));
+
+// LinkedIn OAuth callback
+app.get('/auth/linkedin/callback',
+  passport.authenticate('linkedin', { failureRedirect: '/?error=linkedin_failed' }),
+  (req, res) => {
+    const token = jwt.sign(
+      { id: req.user.id, email: req.user.email, role: req.user.role, name: req.user.name },
+      JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+    // Redirect to dashboard with token as query param (frontend will store it)
+    res.redirect(`/dashboard.html?token=${encodeURIComponent(token)}`);
+  }
+);
+
+// Helper: issue JWT for a user
+function issueToken(user) {
+  return jwt.sign(
+    { id: user.id, email: user.email, role: user.role, name: user.name },
+    JWT_SECRET,
+    { expiresIn: '7d' }
+  );
+}
+
 // Helper to get quiz by id (returns questions & choices but not correctIndex)
-function getQuizById(quizId) {
-  const quizRow = db.prepare('SELECT id, title FROM quizzes WHERE id = ?').get(quizId);
+async function getQuizById(quizId) {
+  const quizRow = await get('SELECT id, title FROM quizzes WHERE id = $1', [quizId]);
   if (!quizRow) return null;
-  const questions = db.prepare('SELECT id, text FROM questions WHERE quizId = ?').all(quizId);
-  const fullQuestions = questions.map(q => {
-    const choices = db.prepare('SELECT text, choiceIndex FROM choices WHERE questionId = ? ORDER BY choiceIndex').all(q.id).map(c => c.text);
-    return { id: q.id, text: q.text, choices };
-  });
+  const questions = await all('SELECT id, text FROM questions WHERE quizId = $1', [quizId]);
+  const fullQuestions = [];
+  for (const q of questions) {
+    const choices = await all('SELECT text, choiceIndex FROM choices WHERE questionId = $1 ORDER BY choiceIndex', [q.id]);
+    fullQuestions.push({
+      id: q.id,
+      text: q.text,
+      choices: choices.map(c => c.text)
+    });
+  }
   return { id: quizRow.id, title: quizRow.title, questions: fullQuestions };
 }
 
 // Public: get first quiz (or quiz id query)
-app.get('/api/quiz', (req, res) => {
-  const quizId = req.query.id || 1;
-  const quiz = getQuizById(quizId);
-  if (!quiz) return res.status(404).json({ error: 'Quiz not found' });
-  res.json(quiz);
+app.get('/api/quiz', async (req, res) => {
+  try {
+    const quizId = req.query.id || 1;
+    const quiz = await getQuizById(quizId);
+    if (!quiz) return res.status(404).json({ error: 'Quiz not found' });
+    res.json(quiz);
+  } catch (err) {
+    console.error('quiz error', err);
+    res.status(500).json({ error: 'Failed to load quiz' });
+  }
 });
 
 // Submit answers and persist result
-app.post('/api/submit', (req, res) => {
-  const { answers, name, quizId } = req.body || {};
-  if (!answers || typeof answers !== 'object') {
-    return res.status(400).json({ error: 'Answers are required' });
+app.post('/api/submit', async (req, res) => {
+  try {
+    const { answers, name, quizId } = req.body || {};
+    if (!answers || typeof answers !== 'object') {
+      return res.status(400).json({ error: 'Answers are required' });
+    }
+    const qId = quizId || 1;
+    const questions = await all('SELECT id, correctIndex FROM questions WHERE quizId = $1', [qId]);
+    if (!questions || questions.length === 0) return res.status(400).json({ error: 'No questions for quiz' });
+
+    let score = 0;
+    questions.forEach(q => {
+      const given = answers[q.id];
+      if (given !== undefined && parseInt(given, 10) === q.correctIndex) score++;
+    });
+
+    const result = {
+      name: name || 'Anonymous',
+      total: questions.length,
+      score,
+      percent: Math.round((score / questions.length) * 100)
+    };
+
+    const insert = await run(
+      'INSERT INTO results (userName, quizId, score, total, percent) VALUES ($1,$2,$3,$4,$5) RETURNING id',
+      [result.name, qId, result.score, result.total, result.percent]
+    );
+
+    res.json(result);
+  } catch (err) {
+    console.error('submit error', err);
+    res.status(500).json({ error: 'Failed to submit answers' });
   }
-  const qId = quizId || 1;
-  const questions = db.prepare('SELECT id, correctIndex FROM questions WHERE quizId = ?').all(qId);
-  if (!questions || questions.length === 0) return res.status(400).json({ error: 'No questions for quiz' });
-
-  let score = 0;
-  questions.forEach(q => {
-    const given = answers[q.id];
-    if (given !== undefined && parseInt(given, 10) === q.correctIndex) score++;
-  });
-
-  const result = {
-    name: name || 'Anonymous',
-    total: questions.length,
-    score,
-    percent: Math.round((score / questions.length) * 100)
-  };
-
-  const insert = db.prepare('INSERT INTO results (userName, quizId, score, total, percent) VALUES (?,?,?,?,?)');
-  insert.run(result.name, qId, result.score, result.total, result.percent);
-
-  res.json(result);
 });
 
 // Auth: register
-app.post('/api/register', (req, res) => {
-  const { name, email, password, role } = req.body || {};
-  if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
-  if (!['student', 'developer', 'recruiter'].includes(role)) return res.status(400).json({ error: 'Invalid role' });
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-  if (existing) return res.status(400).json({ error: 'User already exists' });
-  const passwordHash = bcrypt.hashSync(password, 12);
-  const info = db.prepare('INSERT INTO users (name, email, passwordHash, role) VALUES (?,?,?,?)').run(name || '', email, passwordHash, role);
-  const userId = info.lastInsertRowid;
-  const token = jwt.sign({ id: userId, email, role, name: name || '' }, JWT_SECRET, { expiresIn: '7d' });
-  res.json({ token, id: userId, name: name || '', role });
+app.post('/api/register', async (req, res) => {
+  try {
+    const { name, email, password, role } = req.body || {};
+    if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+    if (!['student', 'developer', 'recruiter'].includes(role)) return res.status(400).json({ error: 'Invalid role' });
+    const existing = await get('SELECT id FROM users WHERE email = $1', [email]);
+    if (existing) return res.status(400).json({ error: 'User already exists' });
+    const passwordHash = bcrypt.hashSync(password, 12);
+    const info = await run(
+      'INSERT INTO users (name, email, passwordHash, role) VALUES ($1,$2,$3,$4) RETURNING id',
+      [name || '', email, passwordHash, role]
+    );
+    const userId = info.lastInsertRowid;
+    const token = jwt.sign({ id: userId, email, role, name: name || '' }, JWT_SECRET, { expiresIn: '7d' });
+    res.json({ token, id: userId, name: name || '', role });
+  } catch (err) {
+    console.error('register error', err);
+    res.status(500).json({ error: 'Registration failed' });
+  }
 });
 
 // Auth: login
-app.post('/api/login', (req, res) => {
-  const { email, password } = req.body || {};
-  if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
-  const user = db.prepare('SELECT id, email, passwordHash, role, name FROM users WHERE email = ?').get(email);
-  if (!user) return res.status(400).json({ error: 'Invalid credentials' });
-  const ok = bcrypt.compareSync(password, user.passwordHash);
-  if (!ok) return res.status(400).json({ error: 'Invalid credentials' });
-  const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
-  res.json({ token, id: user.id, name: user.name, role: user.role });
+app.post('/api/login', async (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+    const user = await get('SELECT id, email, passwordHash, role, name FROM users WHERE email = $1', [email]);
+    if (!user) return res.status(400).json({ error: 'Invalid credentials' });
+    const ok = bcrypt.compareSync(password, user.passwordHash);
+    if (!ok) return res.status(400).json({ error: 'Invalid credentials' });
+    const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
+    res.json({ token, id: user.id, name: user.name, role: user.role });
+  } catch (err) {
+    console.error('login error', err);
+    res.status(500).json({ error: 'Login failed' });
+  }
 });
 
 // Middleware: verify token
@@ -116,77 +260,99 @@ function authMiddleware(req, res, next) {
 }
 
 // Admin: create quiz (protected)
-app.post('/api/admin/quiz', authMiddleware, (req, res) => {
-  if (!req.user || req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
-  const { title, questions } = req.body || {};
-  if (!title || !Array.isArray(questions) || questions.length === 0) return res.status(400).json({ error: 'Invalid payload' });
-  const info = db.prepare('INSERT INTO quizzes (title) VALUES (?)').run(title);
-  const quizId = info.lastInsertRowid;
-  const insertQuestion = db.prepare('INSERT INTO questions (quizId, text, correctIndex) VALUES (?,?,?)');
-  const insertChoice = db.prepare('INSERT INTO choices (questionId, text, choiceIndex) VALUES (?,?,?)');
-  questions.forEach((q, qi) => {
-    const qRes = insertQuestion.run(quizId, q.text, q.correctIndex);
-    const qId = qRes.lastInsertRowid;
-    q.choices.forEach((c, ci) => insertChoice.run(qId, c, ci));
-  });
-  res.json({ ok: true, quizId });
+app.post('/api/admin/quiz', authMiddleware, async (req, res) => {
+  try {
+    if (!req.user || req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+    const { title, questions } = req.body || {};
+    if (!title || !Array.isArray(questions) || questions.length === 0) return res.status(400).json({ error: 'Invalid payload' });
+    const info = await run('INSERT INTO quizzes (title) VALUES ($1) RETURNING id', [title]);
+    const quizId = info.lastInsertRowid;
+    const insertQuestion = 'INSERT INTO questions (quizId, text, correctIndex) VALUES ($1, $2, $3) RETURNING id';
+    const insertChoice = 'INSERT INTO choices (questionId, text, choiceIndex) VALUES ($1, $2, $3)';
+    for (const q of questions) {
+      const qRes = await run(insertQuestion, [quizId, q.text, q.correctIndex]);
+      const qId = qRes.lastInsertRowid;
+      for (const c of q.choices) {
+        await run(insertChoice, [qId, c, q.choices.indexOf(c)]);
+      }
+    }
+    res.json({ ok: true, quizId });
+  } catch (err) {
+    console.error('admin quiz error', err);
+    res.status(500).json({ error: 'Failed to create quiz' });
+  }
 });
 
 // Profile endpoints (save/get) - user must be logged in
-app.post('/api/profile', authMiddleware, (req, res) => {
-  const { linkedin, leetcode } = req.body || {};
-  const userId = req.user.id;
-  const existing = db.prepare('SELECT id FROM profiles WHERE userId = ?').get(userId);
-  if (existing) {
-    db.prepare('UPDATE profiles SET linkedin = ?, leetcode = ? WHERE userId = ?').run(linkedin || '', leetcode || '', userId);
-  } else {
-    db.prepare('INSERT INTO profiles (userId, linkedin, leetcode) VALUES (?,?,?)').run(userId, linkedin || '', leetcode || '');
+app.post('/api/profile', authMiddleware, async (req, res) => {
+  try {
+    const { linkedin, leetcode } = req.body || {};
+    const userId = req.user.id;
+    const existing = await get('SELECT id FROM profiles WHERE userId = $1', [userId]);
+    if (existing) {
+      await run('UPDATE profiles SET linkedin = $1, leetcode = $2 WHERE userId = $3', [linkedin || '', leetcode || '', userId]);
+    } else {
+      await run('INSERT INTO profiles (userId, linkedin, leetcode) VALUES ($1,$2,$3)', [userId, linkedin || '', leetcode || '']);
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('profile save error', err);
+    res.status(500).json({ error: 'Failed to save profile' });
   }
-  res.json({ ok: true });
 });
 
-app.get('/api/profile/:userId', (req, res) => {
-  const userId = req.params.userId;
-  const p = db.prepare('SELECT linkedin, leetcode FROM profiles WHERE userId = ?').get(userId);
-  if (!p) return res.status(404).json({ error: 'Profile not found' });
-  res.json(p);
+app.get('/api/profile/:userId', async (req, res) => {
+  try {
+    const userId = req.params.userId;
+    const p = await get('SELECT linkedin, leetcode FROM profiles WHERE userId = $1', [userId]);
+    if (!p) return res.status(404).json({ error: 'Profile not found' });
+    res.json(p);
+  } catch (err) {
+    console.error('profile get error', err);
+    res.status(500).json({ error: 'Failed to get profile' });
+  }
 });
 
 // Ensure an admin user and a sample quiz exist
-function ensureSampleData() {
-  const admin = db.prepare("SELECT id FROM users WHERE role='admin'").get();
-  if (!admin) {
-    // Password must come from the environment, or a strong random value is
-    // generated and printed once. The old hardcoded 'admin123' is gone.
-    const adminPassword = process.env.SEED_ADMIN_PASSWORD || require('crypto').randomBytes(16).toString('hex');
-    const passwordHash = bcrypt.hashSync(adminPassword, 12);
-    db.prepare('INSERT INTO users (name, email, passwordHash, role) VALUES (?,?,?,?)').run('Admin', 'admin@skilllence.local', passwordHash, 'admin');
-    if (process.env.SEED_ADMIN_PASSWORD) {
-      console.log('Created admin: admin@skilllence.local (password from SEED_ADMIN_PASSWORD)');
-    } else {
-      console.log(`[seed] one-time admin password for admin@skilllence.local: ${adminPassword}`);
+async function ensureSampleData() {
+  try {
+    const admin = await get("SELECT id FROM users WHERE role='admin' LIMIT 1");
+    if (!admin) {
+      // Password must come from the environment, or a strong random value is
+      // generated and printed once. The old hardcoded 'admin123' is gone.
+      const adminPassword = process.env.SEED_ADMIN_PASSWORD || require('crypto').randomBytes(16).toString('hex');
+      const passwordHash = bcrypt.hashSync(adminPassword, 12);
+      await run(
+        'INSERT INTO users (name, email, passwordHash, role) VALUES ($1,$2,$3,$4) RETURNING id',
+        ['Admin', 'admin@skilllence.local', passwordHash, 'admin']
+      );
+      if (process.env.SEED_ADMIN_PASSWORD) {
+        console.log('Created admin: admin@skilllence.local (password from SEED_ADMIN_PASSWORD)');
+      } else {
+        console.log(`[seed] one-time admin password for admin@skilllence.local: ${adminPassword}`);
+      }
     }
-  }
-  const q = db.prepare('SELECT id FROM quizzes LIMIT 1').get();
-  if (!q) {
-    const info = db.prepare('INSERT INTO quizzes (title) VALUES (?)').run('Intro Programming Quiz');
-    const quizId = info.lastInsertRowid;
-    const insertQuestion = db.prepare('INSERT INTO questions (quizId, text, correctIndex) VALUES (?,?,?)');
-    const insertChoice = db.prepare('INSERT INTO choices (questionId, text, choiceIndex) VALUES (?,?,?)');
-    const q1 = insertQuestion.run(quizId, 'Which data structure uses LIFO?', 1);
-    const q1Id = q1.lastInsertRowid;
-    ['Queue','Stack','Tree','Graph'].forEach((c, i) => insertChoice.run(q1Id, c, i));
-    const q2 = insertQuestion.run(quizId, 'What is time complexity of binary search on sorted array?', 1);
-    const q2Id = q2.lastInsertRowid;
-    ['O(n)','O(log n)','O(n log n)','O(1)'].forEach((c, i) => insertChoice.run(q2Id, c, i));
-    const q3 = insertQuestion.run(quizId, 'Which language is primarily used for Android native apps?', 1);
-    const q3Id = q3.lastInsertRowid;
-    ['Swift','Kotlin','JavaScript','Ruby'].forEach((c, i) => insertChoice.run(q3Id, c, i));
-    console.log('Inserted sample quiz');
+    const q = await get('SELECT id FROM quizzes LIMIT 1');
+    if (!q) {
+      const info = await run('INSERT INTO quizzes (title) VALUES ($1) RETURNING id', ['Intro Programming Quiz']);
+      const quizId = info.lastInsertRowid;
+      const insertQuestion = 'INSERT INTO questions (quizId, text, correctIndex) VALUES ($1, $2, $3) RETURNING id';
+      const insertChoice = 'INSERT INTO choices (questionId, text, choiceIndex) VALUES ($1, $2, $3)';
+      const q1 = await run(insertQuestion, [quizId, 'Which data structure uses LIFO?', 1]);
+      const q1Id = q1.lastInsertRowid;
+      ['Queue','Stack','Tree','Graph'].forEach((c, i) => run(insertChoice, [q1Id, c, i]));
+      const q2 = await run(insertQuestion, [quizId, 'What is time complexity of binary search on sorted array?', 1]);
+      const q2Id = q2.lastInsertRowid;
+      ['O(n)','O(log n)','O(n log n)','O(1)'].forEach((c, i) => run(insertChoice, [q2Id, c, i]));
+      const q3 = await run(insertQuestion, [quizId, 'Which language is primarily used for Android native apps?', 1]);
+      const q3Id = q3.lastInsertRowid;
+      ['Swift','Kotlin','JavaScript','Ruby'].forEach((c, i) => run(insertChoice, [q3Id, c, i]));
+      console.log('Inserted sample quiz');
+    }
+  } catch (err) {
+    console.error('ensureSampleData error', err);
   }
 }
-
-ensureSampleData();
 
 // Animations metadata endpoint
 app.get('/api/animations', (req, res) => {
@@ -199,16 +365,19 @@ app.get('/api/animations', (req, res) => {
 });
 
 // ============ AI Test Endpoints ============
-// Generate or fetch an AI test for a language. If OPENAI_API_KEY is configured, server may call OpenAI to generate a fresh task.
 app.post('/api/ai-test/generate', authMiddleware, async (req, res) => {
   try {
     const { language, difficulty } = req.body || {};
-    // If OPENAI_API_KEY is present you could call OpenAI to generate a new problem here.
-    // For the prototype, fetch a sample from DB matching language/difficulty.
-    const sample = db.prepare('SELECT id, title, language, difficulty, description, samples FROM ai_tests WHERE language = ? ORDER BY id LIMIT 1').get(language || 'python');
+    const sample = await get('SELECT id, title, language, difficulty, description, samples FROM ai_tests WHERE language = $1 ORDER BY id LIMIT 1', [language || 'python']);
     if (!sample) return res.status(404).json({ error: 'No AI tests available for this language' });
-    // return parsed samples
-    const out = { id: sample.id, title: sample.title, language: sample.language, difficulty: sample.difficulty, description: sample.description, samples: JSON.parse(sample.samples) };
+    const out = {
+      id: sample.id,
+      title: sample.title,
+      language: sample.language,
+      difficulty: sample.difficulty,
+      description: sample.description,
+      samples: typeof sample.samples === 'string' ? JSON.parse(sample.samples) : sample.samples
+    };
     res.json(out);
   } catch (err) {
     console.error('generate ai test error', err);
@@ -216,34 +385,36 @@ app.post('/api/ai-test/generate', authMiddleware, async (req, res) => {
   }
 });
 
-// Submit code for AI test. If Judge0 is configured, this will forward the code for execution; otherwise a mock evaluation is performed.
 app.post('/api/ai-test/submit', authMiddleware, async (req, res) => {
   try {
     const { testId, code, language } = req.body || {};
     if (!testId || !code) return res.status(400).json({ error: 'testId and code required' });
-    const test = db.prepare('SELECT id, samples, language AS testLang FROM ai_tests WHERE id = ?').get(testId);
+    const test = await get('SELECT id, samples, language AS testLang FROM ai_tests WHERE id = $1', [testId]);
     if (!test) return res.status(404).json({ error: 'Test not found' });
 
     // If Judge0 configured, send a run request for each sample
     if (JUDGE0_URL) {
       try {
-        const samples = JSON.parse(test.samples);
-        // simple judge0 integration: create submissions for each sample and poll result
+        const samples = typeof test.samples === 'string' ? JSON.parse(test.samples) : test.samples;
         const fetch = require('node-fetch');
         const submissions = [];
         for (const s of samples) {
-          // create submission
           const body = { source_code: code, language_id: mapLanguageToJudge0(language || test.testLang), stdin: s.input };
-          const createRes = await fetch(`${JUDGE0_URL}/submissions?wait=true`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Auth-Token': JUDGE0_KEY || '' }, body: JSON.stringify(body) });
+          const createRes = await fetch(`${JUDGE0_URL}/submissions?wait=true`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Auth-Token': JUDGE0_KEY || '' },
+            body: JSON.stringify(body)
+          });
           const jr = await createRes.json();
           submissions.push(jr);
         }
-        // compute score: count passed
         let passed = 0;
         submissions.forEach(s => { if (s && s.status && s.status.id === 3) passed++; });
         const score = Math.round((passed / submissions.length) * 100);
-        const insert = db.prepare('INSERT INTO ai_submissions (testId, userId, language, code, result, score) VALUES (?,?,?,?,?)');
-        insert.run(testId, req.user.id, language || test.testLang, code, JSON.stringify(submissions), score);
+        await run(
+          'INSERT INTO ai_submissions (testId, userId, language, code, result, score) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
+          [testId, req.user.id, language || test.testLang, code, JSON.stringify(submissions), score]
+        );
         return res.json({ ok: true, score, details: submissions });
       } catch (e) {
         console.error('Judge0 error', e);
@@ -252,8 +423,7 @@ app.post('/api/ai-test/submit', authMiddleware, async (req, res) => {
     }
 
     // Fallback/mock evaluation: compare outputs by running textual expectations—NO code execution for safety.
-    const samples = JSON.parse(test.samples);
-    // Mock evaluator: if code contains the expected output string as a literal, mark pass for that sample.
+    const samples = typeof test.samples === 'string' ? JSON.parse(test.samples) : test.samples;
     let passed = 0;
     const details = [];
     for (const s of samples) {
@@ -263,7 +433,10 @@ app.post('/api/ai-test/submit', authMiddleware, async (req, res) => {
       if (ok) passed++;
     }
     const score = Math.round((passed / samples.length) * 100);
-    db.prepare('INSERT INTO ai_submissions (testId, userId, language, code, result, score) VALUES (?,?,?,?,?)').run(testId, req.user.id, language || test.testLang, code, JSON.stringify(details), score);
+    await run(
+      'INSERT INTO ai_submissions (testId, userId, language, code, result, score) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
+      [testId, req.user.id, language || test.testLang, code, JSON.stringify(details), score]
+    );
     res.json({ ok: true, score, details });
   } catch (err) {
     console.error('ai test submit error', err);
@@ -283,94 +456,130 @@ function mapLanguageToJudge0(lang) {
 }
 
 // ============ STUDENT ENDPOINTS ============
-// Get student's quiz history and skill progress
-app.get('/api/student/progress', authMiddleware, (req, res) => {
-  if (req.user.role !== 'student') return res.status(403).json({ error: 'Students only' });
-  const userName = req.user.name || req.user.email;
-  const results = db.prepare('SELECT id, quizId, score, total, percent, createdAt FROM results WHERE userName = ? ORDER BY createdAt DESC LIMIT 20').all(userName);
-  const stats = {
-    totalAttempts: results.length,
-    avgScore: results.length > 0 ? Math.round(results.reduce((sum, r) => sum + r.percent, 0) / results.length) : 0,
-    highestScore: results.length > 0 ? Math.max(...results.map(r => r.percent)) : 0
-  };
-  res.json({ stats, results });
+app.get('/api/student/progress', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'student') return res.status(403).json({ error: 'Students only' });
+    const userName = req.user.name || req.user.email;
+    const results = await all('SELECT id, quizId, score, total, percent, createdAt FROM results WHERE userName = $1 ORDER BY createdAt DESC LIMIT 20', [userName]);
+    const stats = {
+      totalAttempts: results.length,
+      avgScore: results.length > 0 ? Math.round(results.reduce((sum, r) => sum + r.percent, 0) / results.length) : 0,
+      highestScore: results.length > 0 ? Math.max(...results.map(r => r.percent)) : 0
+    };
+    res.json({ stats, results });
+  } catch (err) {
+    console.error('student progress error', err);
+    res.status(500).json({ error: 'Failed to get progress' });
+  }
 });
 
 // ============ DEVELOPER ENDPOINTS ============
-// Get developer's comprehensive skill analytics
-app.get('/api/developer/analytics', authMiddleware, (req, res) => {
-  if (req.user.role !== 'developer') return res.status(403).json({ error: 'Developers only' });
-  const userId = req.user.id;
-  const profile = db.prepare('SELECT linkedin, leetcode FROM profiles WHERE userId = ?').get(userId);
-  const devResults = db.prepare('SELECT score, total, percent FROM results WHERE userName = ? ORDER BY createdAt DESC LIMIT 10').all(req.user.email);
-  const skillScore = devResults.length > 0 ? Math.round(devResults.reduce((sum, r) => sum + r.percent, 0) / devResults.length) : 0;
-  const analytics = {
-    name: req.user.name || req.user.email,
-    profile: profile || { linkedin: '', leetcode: '' },
-    skillScore,
-    recentTests: devResults.slice(0, 5),
-    strengths: ['Problem Solving', 'Data Structures'],
-    areasForImprovement: ['System Design', 'Advanced Algorithms']
-  };
-  res.json(analytics);
+app.get('/api/developer/analytics', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'developer') return res.status(403).json({ error: 'Developers only' });
+    const userId = req.user.id;
+    const profile = await get('SELECT linkedin, leetcode FROM profiles WHERE userId = $1', [userId]);
+    const devResults = await all('SELECT score, total, percent FROM results WHERE userName = $1 ORDER BY createdAt DESC LIMIT 10', [req.user.email]);
+    const skillScore = devResults.length > 0 ? Math.round(devResults.reduce((sum, r) => sum + r.percent, 0) / devResults.length) : 0;
+    const analytics = {
+      name: req.user.name || req.user.email,
+      profile: profile || { linkedin: '', leetcode: '' },
+      skillScore,
+      recentTests: devResults.slice(0, 5),
+      strengths: ['Problem Solving', 'Data Structures'],
+      areasForImprovement: ['System Design', 'Advanced Algorithms']
+    };
+    res.json(analytics);
+  } catch (err) {
+    console.error('developer analytics error', err);
+    res.status(500).json({ error: 'Failed to get analytics' });
+  }
 });
 
 // ============ RECRUITER ENDPOINTS ============
-// List all developers (searchable)
-app.get('/api/recruiter/candidates', authMiddleware, (req, res) => {
-  if (req.user.role !== 'recruiter') return res.status(403).json({ error: 'Recruiters only' });
-  const search = req.query.search || '';
-  const limit = Math.min(parseInt(req.query.limit, 10) || 20, 100);
-  // Get users with developer role and their profiles
-  const candidates = db.prepare(
-    `SELECT u.id, u.name, u.email, p.linkedin, p.leetcode FROM users u
-     LEFT JOIN profiles p ON u.id = p.userId
-     WHERE u.role='developer' AND (u.name LIKE ? OR u.email LIKE ? OR p.linkedin LIKE ? OR p.leetcode LIKE ?)
-     LIMIT ?`
-  ).all(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, limit);
-  res.json(candidates);
+app.get('/api/recruiter/candidates', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'recruiter') return res.status(403).json({ error: 'Recruiters only' });
+    const search = req.query.search || '';
+    const limit = Math.min(parseInt(req.query.limit, 10) || 20, 100);
+    const candidates = await all(
+      `SELECT u.id, u.name, u.email, p.linkedin, p.leetcode FROM users u
+       LEFT JOIN profiles p ON u.id = p.userId
+       WHERE u.role='developer' AND (u.name ILIKE $1 OR u.email ILIKE $1 OR p.linkedin ILIKE $1 OR p.leetcode ILIKE $1)
+       LIMIT $2`,
+      [`%${search}%`, limit]
+    );
+    res.json(candidates);
+  } catch (err) {
+    console.error('recruiter candidates error', err);
+    res.status(500).json({ error: 'Failed to get candidates' });
+  }
 });
 
-// Get candidate skill profile (recruiter view)
-app.get('/api/recruiter/candidate/:userId', authMiddleware, (req, res) => {
-  if (req.user.role !== 'recruiter') return res.status(403).json({ error: 'Recruiters only' });
-  const userId = req.params.userId;
-  const user = db.prepare('SELECT id, name, email FROM users WHERE id = ? AND role=\'developer\'').get(userId);
-  if (!user) return res.status(404).json({ error: 'Developer not found' });
-  const profile = db.prepare('SELECT linkedin, leetcode FROM profiles WHERE userId = ?').get(userId);
-  const results = db.prepare('SELECT score, total, percent, createdAt FROM results WHERE userName = ? ORDER BY createdAt DESC LIMIT 10').all(user.email);
-  const skillScore = results.length > 0 ? Math.round(results.reduce((sum, r) => sum + r.percent, 0) / results.length) : 0;
-  const candidate = {
-    id: user.id,
-    name: user.name,
-    email: user.email,
-    profile: profile || { linkedin: '', leetcode: '' },
-    skillScore,
-    testAttempts: results.length,
-    recentTests: results.slice(0, 3),
-    skillTrend: results.map(r => r.percent)
-  };
-  res.json(candidate);
+app.get('/api/recruiter/candidate/:userId', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'recruiter') return res.status(403).json({ error: 'Recruiters only' });
+    const userId = req.params.userId;
+    const user = await get('SELECT id, name, email FROM users WHERE id = $1 AND role=\'developer\'', [userId]);
+    if (!user) return res.status(404).json({ error: 'Developer not found' });
+    const profile = await get('SELECT linkedin, leetcode FROM profiles WHERE userId = $1', [userId]);
+    const results = await all('SELECT score, total, percent, createdAt FROM results WHERE userName = $1 ORDER BY createdAt DESC LIMIT 10', [user.email]);
+    const skillScore = results.length > 0 ? Math.round(results.reduce((sum, r) => sum + r.percent, 0) / results.length) : 0;
+    const candidate = {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      profile: profile || { linkedin: '', leetcode: '' },
+      skillScore,
+      testAttempts: results.length,
+      recentTests: results.slice(0, 3),
+      skillTrend: results.map(r => r.percent)
+    };
+    res.json(candidate);
+  } catch (err) {
+    console.error('recruiter candidate error', err);
+    res.status(500).json({ error: 'Failed to get candidate' });
+  }
 });
 
-// Get recruiter dashboard stats
-app.get('/api/recruiter/dashboard', authMiddleware, (req, res) => {
-  if (req.user.role !== 'recruiter') return res.status(403).json({ error: 'Recruiters only' });
-  const totalDevelopers = db.prepare("SELECT COUNT(*) as count FROM users WHERE role='developer'").get().count;
-  const totalStudents = db.prepare("SELECT COUNT(*) as count FROM users WHERE role='student'").get().count;
-  const totalTests = db.prepare('SELECT COUNT(*) as count FROM results').get().count;
-  const avgSkillScore = db.prepare('SELECT AVG(percent) as avg FROM results').get().avg || 0;
-  res.json({
-    totalDevelopers,
-    totalStudents,
-    totalTests,
-    avgSkillScore: Math.round(avgSkillScore)
-  });
+app.get('/api/recruiter/dashboard', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'recruiter') return res.status(403).json({ error: 'Recruiters only' });
+    const totalDevelopers = (await get("SELECT COUNT(*) as count FROM users WHERE role='developer'")).count;
+    const totalStudents = (await get("SELECT COUNT(*) as count FROM users WHERE role='student'")).count;
+    const totalTests = (await get('SELECT COUNT(*) as count FROM results')).count;
+    const avgRow = await get('SELECT AVG(percent) as avg FROM results');
+    const avgSkillScore = avgRow.avg || 0;
+    res.json({
+      totalDevelopers,
+      totalStudents,
+      totalTests,
+      avgSkillScore: Math.round(avgSkillScore)
+    });
+  } catch (err) {
+    console.error('recruiter dashboard error', err);
+    res.status(500).json({ error: 'Failed to get dashboard' });
+  }
 });
 
-// Fallback to index.html for SPA-like routing
+// Fallback to React index.html for SPA-like routing (API routes handled above)
 app.get('*', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+  res.sendFile(path.join(__dirname, 'client', 'dist', 'index.html'));
 });
 
-app.listen(PORT, () => console.log(`Skill lence server running on port ${PORT}`));
+// Start server after DB initialization (only when run directly, not when required for tests)
+async function startServer() {
+  await initDb();
+  await testConnection();
+  await ensureSampleData();
+  app.listen(PORT, () => console.log(`Skill lence server running on port ${PORT}`));
+}
+
+if (require.main === module) {
+  startServer().catch(err => {
+    console.error('[fatal] Failed to start server:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = app;

@@ -1,7 +1,31 @@
 // Dashboard JS - role-based views and API interactions
 
-const token = localStorage.getItem('skilllence_token');
+let token = localStorage.getItem('skilllence_token');
 const user = JSON.parse(localStorage.getItem('skilllence_user') || '{}');
+
+// Handle token from OAuth callback URL (e.g., after LinkedIn login)
+if (!token) {
+  const urlParams = new URLSearchParams(window.location.search);
+  const urlToken = urlParams.get('token');
+  if (urlToken) {
+    token = urlToken;
+    localStorage.setItem('skilllence_token', token);
+    // Decode JWT payload to get user info without needing a separate API call
+    try {
+      const payload = JSON.parse(atob(urlToken.split('.')[1]));
+      localStorage.setItem('skilllence_user', JSON.stringify({
+        id: payload.id,
+        email: payload.email,
+        name: payload.name || '',
+        role: payload.role
+      }));
+    } catch (e) {
+      // If we can't decode, the API will return user info on next request
+    }
+    // Clean the URL
+    window.history.replaceState({}, document.title, window.location.pathname);
+  }
+}
 
 if (!token) window.location.href = '/';
 
