@@ -1,0 +1,12 @@
+node_modules/
+.env
+*.log
+.DS_Store
+skilllence.db
+
+# Skill-lense app subdirectory
+dt projject/skill-lence/node_modules/
+dt projject/skill-lence/.env
+dt projject/skill-lence/skilllence.db
+dt projject/skill-lence/client/dist/
+dt projject/skill-lence/client/node_modules/

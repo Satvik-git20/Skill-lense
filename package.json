@@ -1,0 +1,12 @@
+{
+  "name": "skill-lense",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Skill lence - connect developers, recruiters and students",
+  "scripts": {
+    "postinstall": "cd \"dt projject/skill-lence\" && npm install",
+    "build": "cd \"dt projject/skill-lence/client\" && npm install && npm run build",
+    "start": "cd \"dt projject/skill-lence\" && npm start",
+    "seed": "cd \"dt projject/skill-lence\" && npm run seed"
+  }
+}
