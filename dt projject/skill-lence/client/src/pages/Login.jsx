@@ -51,7 +51,7 @@ export function LoginPage() {
       </div>
 
       <div style={{ maxWidth: 450, margin: '0 auto' }}>
-        <div style={{ display: 'flex', gap: 0.5rem, marginBottom: '1.5rem' }}>
+        <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '1.5rem' }}>
           <button
             className={`btn-outline ${tab === 'login' ? 'btn-primary' : ''}`}
             onClick={() => setTab('login')}
